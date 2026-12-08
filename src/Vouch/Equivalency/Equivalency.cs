@@ -12,6 +12,30 @@ internal static class Equivalency
     internal const int MaxListed = 10;
     internal const int MaxItems = 1_000_000;
 
+    // An equal pair that took less work than this is not put in the settled-pair dictionary unless it is reached again.
+    // Work is one for each object, collection or dictionary walked, plus one for each item and entry in them,
+    // one for every 8 members of an object and one for every 256 characters of a string.
+    internal const int MemoMinWork = 16;
+
+    // How many other small equal pairs a kept pair outlives before the next one replaces it. The first
+    // MemoShortStays kept pairs stay for MemoKeepShort, which finds a pair that neighbours share. Later ones stay
+    // for MemoKeepLong, which finds one of many lookup objects. Each stay plus one is prime (17 and 181), and 181
+    // is one more than a multiple of 60, so with rows of 2 to 6 small pairs each turnover lands on the next pair of the row.
+    internal const int MemoKeepShort = 16;
+    internal const int MemoShortStays = 2;
+    internal const int MemoKeepLong = 180;
+
+    // Once a comparison has done this much work, or has found a kept pair shared, every equal pair is settled,
+    // as it was before the kept pair existed. A pair first walked before that point has no entry, so after it
+    // the pair can be walked again once for each greater depth it is reached at. The work added over settling
+    // every pair is bounded for a given depth limit, by about this much for each depth. The 100 reordered records
+    // of the benchmark count 951 and have to stay under it to allocate no dictionary.
+    internal const int MemoAllWork = 1024;
+
+    // The shifts that turn a member count and a string length into work.
+    internal const int MemberWorkShift = 3;
+    internal const int StringWorkShift = 8;
+
     [RequiresUnreferencedCode(TrimMessages.Equivalency)]
     public static bool AreEquivalent(object? subject, object? expectation, EquivalencyOptions options)
     {
@@ -190,17 +214,31 @@ internal sealed class Comparison
     // A pair already walked to the end: no differences (Failures 0) or a known difference count.
     private readonly record struct Settled(int Depth, int Failures);
 
+    // Created with the first of them. Most comparisons need none, so they cost one field, not three.
+    private sealed class Caches
+    {
+        public Dictionary<object, object?[]>? Arrays;
+        public Dictionary<object, DictionaryView>? Views;
+        public Dictionary<PairKey, Settled>? Settled;
+    }
+
     private static readonly List<Difference> NoDifferences = new();
 
     private readonly bool _collect;
     private readonly int _maxListed;
     private List<Difference>? _differences;
-    private Dictionary<object, object?[]>? _arrays;
-    private Dictionary<object, DictionaryView>? _views;
+    private Caches? _caches;
     private readonly List<Step> _path = new();
     private readonly List<object> _pairs = new();
-    private Dictionary<PairKey, Settled>? _settled;
     private int _ignoredCycles;
+    private int _work;
+
+    // One equal pair that was too small for the dictionary, the depth it was proven at, and an age that counts
+    // the other small pairs finished since. The age runs on through the short stays and then round the long one.
+    private object? _keptSubject;
+    private object? _keptExpectation;
+    private int _keptDepth;
+    private byte _keptAge;
 
     private bool _quiet;
     private bool _stopOnFirst;
@@ -237,11 +275,11 @@ internal sealed class Comparison
             return copy;
         }
 
-        _arrays ??= new Dictionary<object, object?[]>(ReferenceEqualityComparer.Instance);
-        if (!_arrays.TryGetValue(sequence, out var items))
+        var arrays = (_caches ??= new Caches()).Arrays ??= new Dictionary<object, object?[]>(ReferenceEqualityComparer.Instance);
+        if (!arrays.TryGetValue(sequence, out var items))
         {
             items = Equivalency.Snapshot((IEnumerable)sequence);
-            _arrays[sequence] = items;
+            arrays[sequence] = items;
         }
 
         return items;
@@ -255,11 +293,11 @@ internal sealed class Comparison
             return DictionaryView.Of(dictionary);
         }
 
-        _views ??= new Dictionary<object, DictionaryView>(ReferenceEqualityComparer.Instance);
-        if (!_views.TryGetValue(dictionary, out var view))
+        var views = (_caches ??= new Caches()).Views ??= new Dictionary<object, DictionaryView>(ReferenceEqualityComparer.Instance);
+        if (!views.TryGetValue(dictionary, out var view))
         {
             view = DictionaryView.Of(dictionary);
-            _views[dictionary] = view;
+            views[dictionary] = view;
         }
 
         return view;
@@ -309,6 +347,11 @@ internal sealed class Comparison
             switch (shape.Kind)
             {
                 case TypeKind.Scalar:
+                    if (expectation is string text)
+                    {
+                        _work += text.Length >> Equivalency.StringWorkShift;
+                    }
+
                     if (!ScalarEquals(subject, expectation))
                     {
                         Add(Kind.Mismatch, subject, expectation);
@@ -456,7 +499,8 @@ internal sealed class Comparison
             if (memoize)
             {
                 key = new PairKey(subject, expectation, Options);
-                if (_settled is not null && _settled.TryGetValue(key, out var known))
+                var settled = _caches?.Settled;
+                if (settled is not null && settled.TryGetValue(key, out var known))
                 {
                     if (known.Failures == 0 && pathCount <= known.Depth)
                     {
@@ -469,10 +513,25 @@ internal sealed class Comparison
                         return;
                     }
                 }
+
+                // The kept pair is reached again: several members, items or rows hold these two objects.
+                // That shows the graph shares small pairs, so from here on every equal pair is settled.
+                if (ReferenceEquals(subject, _keptSubject) && ReferenceEquals(expectation, _keptExpectation))
+                {
+                    _keptSubject = null;
+                    _keptExpectation = null;
+                    _work = Math.Max(_work, Equivalency.MemoAllWork);
+                    if (pathCount <= _keptDepth)
+                    {
+                        Settle(key, _keptDepth, 0);
+                        return;
+                    }
+                }
             }
 
             var before = Total;
             var cyclesBefore = _ignoredCycles;
+            var workBefore = _work++;
             _pairs.Add(subject);
             _pairs.Add(expectation);
             switch (shape.Kind)
@@ -489,9 +548,27 @@ internal sealed class Comparison
             }
 
             // A subtree that hit an ignored cycle depends on the pairs above it, so it is not settled.
-            if (memoize && _ignoredCycles == cyclesBefore && (Total == before || !_stopOnFirst))
+            if (memoize && _ignoredCycles == cyclesBefore)
             {
-                Settle(key, pathCount, Total - before);
+                if (Total != before)
+                {
+                    if (!_stopOnFirst)
+                    {
+                        Settle(key, pathCount, Total - before);
+                    }
+                }
+                else if (_work - workBefore >= Equivalency.MemoMinWork || _work >= Equivalency.MemoAllWork)
+                {
+                    Settle(key, pathCount, 0);
+                }
+                else if (_keptSubject is null || KeptStayIsOver())
+                {
+                    // Too small to be worth a dictionary entry unless it turns out to be shared, so a small graph
+                    // that shares nothing never creates the dictionary.
+                    _keptSubject = subject;
+                    _keptExpectation = expectation;
+                    _keptDepth = pathCount;
+                }
             }
         }
         catch (TooManyItemsException)
@@ -513,20 +590,39 @@ internal sealed class Comparison
         }
     }
 
+    // Counts one more small pair against the kept one and says whether it now gives way.
+    private bool KeptStayIsOver()
+    {
+        const int LongFrom = Equivalency.MemoShortStays * (Equivalency.MemoKeepShort + 1);
+        if (_keptAge < LongFrom)
+        {
+            return _keptAge++ % (Equivalency.MemoKeepShort + 1) == Equivalency.MemoKeepShort;
+        }
+
+        if (_keptAge < LongFrom + Equivalency.MemoKeepLong)
+        {
+            _keptAge++;
+            return false;
+        }
+
+        _keptAge = LongFrom;
+        return true;
+    }
+
     private void Settle(PairKey key, int depth, int failures)
     {
-        _settled ??= new Dictionary<PairKey, Settled>();
-        if (_settled.TryGetValue(key, out var old) && old.Failures == 0)
+        var settled = (_caches ??= new Caches()).Settled ??= new Dictionary<PairKey, Settled>();
+        if (settled.TryGetValue(key, out var old) && old.Failures == 0)
         {
             if (failures == 0 && depth > old.Depth)
             {
-                _settled[key] = new Settled(depth, 0);
+                settled[key] = new Settled(depth, 0);
             }
 
             return;
         }
 
-        _settled[key] = new Settled(depth, failures);
+        settled[key] = new Settled(depth, failures);
     }
 
     [RequiresUnreferencedCode(TrimMessages.Equivalency)]
@@ -540,6 +636,7 @@ internal sealed class Comparison
             return;
         }
 
+        _work += members.Length >> Equivalency.MemberWorkShift;
         var selected = 0;
         for (var i = 0; i < members.Length && !Stop; i++)
         {
@@ -629,6 +726,7 @@ internal sealed class Comparison
     {
         var actual = Elements(subject);
         var expected = Elements(expectation);
+        _work += expected.Length;
         if (actual.Length != expected.Length)
         {
             Add(Kind.Count, actual.Length, expected.Length);
@@ -656,6 +754,7 @@ internal sealed class Comparison
     {
         var actual = View(subject);
         var expected = View(expectation);
+        _work += expected.Count;
         var missing = false;
         foreach (var entry in expected.Entries())
         {

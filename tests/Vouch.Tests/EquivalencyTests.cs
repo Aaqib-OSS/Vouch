@@ -1362,6 +1362,198 @@ public class EquivalencyTests
         return node;
     }
 
+    public sealed class DiamondNode
+    {
+        private readonly ReadCount _reads;
+        private DiamondArm? _left;
+        private DiamondArm? _right;
+
+        public DiamondNode(ReadCount reads) => _reads = reads;
+
+        public int Value { get; init; }
+        public DiamondArm? Left { get { _reads.Reads++; return _left; } init => _left = value; }
+        public DiamondArm? Right { get { _reads.Reads++; return _right; } init => _right = value; }
+    }
+
+    public sealed class DiamondArm
+    {
+        private readonly ReadCount _reads;
+        private readonly DiamondNode _next;
+
+        public DiamondArm(ReadCount reads, DiamondNode next)
+        {
+            _reads = reads;
+            _next = next;
+        }
+
+        public DiamondNode Next { get { _reads.Reads++; return _next; } }
+    }
+
+    // Each node is reached through two arms, so no object holds the same child in two members and only the pair memo
+    // stops the walk doubling at every level. At 12 levels it reads 100 when equal and 188 when the leaf differs,
+    // the same as remembering every pair from the start. No memo reads 49,144. The budget is twice the equal count.
+    private const int DiamondReadBudget = 200;
+
+    private static DiamondNode DiamondGraph(int levels, int leaf, ReadCount reads)
+    {
+        var node = new DiamondNode(reads) { Value = leaf };
+        for (var i = 0; i < levels; i++)
+        {
+            node = new DiamondNode(reads) { Left = new DiamondArm(reads, node), Right = new DiamondArm(reads, node) };
+        }
+
+        return node;
+    }
+
+    // Counts how often the engine copies the items out, which it does once per side each time it walks the pair.
+    public sealed class CountedItems : ICollection
+    {
+        private readonly int[] _items;
+        private readonly ReadCount _copies;
+
+        public CountedItems(int count, ReadCount copies)
+        {
+            _items = Enumerable.Range(0, count).ToArray();
+            _copies = copies;
+        }
+
+        public int Count => _items.Length;
+        public bool IsSynchronized => false;
+        public object SyncRoot => this;
+
+        public void CopyTo(Array array, int index)
+        {
+            _copies.Reads++;
+            _items.CopyTo(array, index);
+        }
+
+        public IEnumerator GetEnumerator() => _items.GetEnumerator();
+    }
+
+    // Counts how often the engine lists the entries, which it does once each time it walks the pair.
+    public sealed class CountedTable : Hashtable
+    {
+        private readonly ReadCount _listings;
+
+        public CountedTable(int count, ReadCount listings)
+        {
+            _listings = listings;
+            for (var i = 0; i < count; i++)
+            {
+                Add("k" + i, i);
+            }
+        }
+
+        public override IDictionaryEnumerator GetEnumerator()
+        {
+            _listings.Reads++;
+            return base.GetEnumerator();
+        }
+    }
+
+    public sealed class ItemsRow
+    {
+        public object? Items { get; init; }
+        public List<EqPerson>? Owners { get; init; }
+        public int Id { get; init; }
+    }
+
+    public sealed class NodeRow
+    {
+        public CountedNode? Shared { get; init; }
+        public long Id { get; init; }
+    }
+
+    public sealed class OwnThenSharedRow
+    {
+        public EqPerson? Mine { get; init; }
+        public CountedNode? Shared { get; init; }
+        public long Id { get; init; }
+    }
+
+    public sealed class SharedAmongOwnRow
+    {
+        public EqPerson? Mine1 { get; init; }
+        public CountedNode? Shared { get; init; }
+        public EqPerson? Mine2 { get; init; }
+        public EqPerson? Mine3 { get; init; }
+        public long Id { get; init; }
+    }
+
+    public sealed class TextNode
+    {
+        private readonly ReadCount _reads;
+        private readonly string _text;
+
+        public TextNode(ReadCount reads, string text)
+        {
+            _reads = reads;
+            _text = text;
+        }
+
+        public string Text { get { _reads.Reads++; return _text; } }
+    }
+
+    public sealed class TextRow
+    {
+        public TextNode? Doc { get; init; }
+        public long Id { get; init; }
+    }
+
+    public sealed class WideNode
+    {
+        private readonly ReadCount _reads;
+        private readonly WideNode? _next;
+
+        public WideNode(ReadCount reads, WideNode? next)
+        {
+            _reads = reads;
+            _next = next;
+        }
+
+        public WideNode? Next { get { _reads.Reads++; return _next; } }
+        public int P01 { get; init; }
+        public int P02 { get; init; }
+        public int P03 { get; init; }
+        public int P04 { get; init; }
+        public int P05 { get; init; }
+        public int P06 { get; init; }
+        public int P07 { get; init; }
+        public int P08 { get; init; }
+        public int P09 { get; init; }
+        public int P10 { get; init; }
+        public int P11 { get; init; }
+        public int P12 { get; init; }
+        public int P13 { get; init; }
+        public int P14 { get; init; }
+        public int P15 { get; init; }
+    }
+
+    public sealed class WideRow
+    {
+        public WideNode? Chain { get; init; }
+        public long Id { get; init; }
+    }
+
+    public class CycleRoot { public QNode? First { get; set; } public PNode? Second { get; set; } }
+
+    // Row i holds lookup object i % lookups on both sides. One walk of a lookup pair is 10 reads.
+    private static (List<NodeRow> Left, List<NodeRow> Right) RowsHoldingInTurn(int lookups, int rows, ReadCount reads)
+    {
+        var a = Enumerable.Range(0, lookups).Select(i => new CountedNode(reads) { Value = i }).ToList();
+        var b = Enumerable.Range(0, lookups).Select(i => new CountedNode(reads) { Value = i }).ToList();
+        return (Enumerable.Range(0, rows).Select(i => new NodeRow { Shared = a[i % lookups], Id = i }).ToList(),
+            Enumerable.Range(0, rows).Select(i => new NodeRow { Shared = b[i % lookups], Id = i }).ToList());
+    }
+
+    private static List<ItemsRow> RowsSharing(object items, int rows, int owners) =>
+        Enumerable.Range(0, rows).Select(i => new ItemsRow
+        {
+            Items = items,
+            Owners = owners == 0 ? null : Enumerable.Range(0, owners).Select(o => new EqPerson { Id = o }).ToList(),
+            Id = i,
+        }).ToList();
+
     public sealed class DriftingKey : IEquatable<DriftingKey>
     {
         private static int _next;
@@ -1404,6 +1596,253 @@ public class EquivalencyTests
         var right = new SharedNode { A = new SharedNode { Value = 1 }, B = other };
         var msg = Message(() => left.Should().BeEquivalentTo(right));
         Assert.Contains("B.Value was 1, expected 2.", msg);
+    }
+
+    [Fact]
+    public void Shared_pair_that_differs_is_reported_under_every_member_that_holds_it()
+    {
+        var shared = new SharedNode { Value = 1 };
+        var other = new SharedNode { Value = 2 };
+        var left = new SharedNode { A = shared, B = shared };
+        var right = new SharedNode { A = other, B = other };
+        var msg = Message(() => left.Should().BeEquivalentTo(right));
+        Assert.Contains("\n  A.Value was 1, expected 2.", msg);
+        Assert.Contains("\n  B.Value was 1, expected 2.", msg);
+    }
+
+    // 200 rows hold one collection. It is copied once per side, 2 copies. Walking it again for every row is 400.
+    // 5 items is under Equivalency.MemoMinWork, so the pair is kept and settled when the next row reaches it,
+    // also when a small object of the row's own finishes in between. 100 items is over, so the pair is settled when
+    // first walked. With 20 owners a row, the first kept pair has given way before the next row reaches the
+    // collection, so only the count of items stops a second copy.
+    [Theory]
+    [InlineData(5, 0)]
+    [InlineData(5, 1)]
+    [InlineData(100, 0)]
+    [InlineData(100, 1)]
+    [InlineData(100, 20)]
+    public void Scalar_collection_shared_by_many_rows_is_copied_once(int items, int owners)
+    {
+        var copies = new ReadCount();
+        var left = RowsSharing(new CountedItems(items, copies), 200, owners);
+        var right = RowsSharing(new CountedItems(items, copies), 200, owners);
+        Bounded(() => { left.Should().BeEquivalentTo(right); return 0; });
+        Assert.InRange(copies.Reads, 2, 3);
+    }
+
+    // Same for a dictionary of scalars: its entries are listed once, not once for each of the 200 rows.
+    [Fact]
+    public void Scalar_dictionary_shared_by_many_rows_is_listed_once()
+    {
+        var listings = new ReadCount();
+        var left = RowsSharing(new CountedTable(100, listings), 200, 20);
+        var right = RowsSharing(new CountedTable(100, listings), 200, 20);
+        Bounded(() => { left.Should().BeEquivalentTo(right); return 0; });
+        Assert.InRange(listings.Reads, 1, 2);
+    }
+
+    // 16 small pairs finish under A, B and C, so the pair under D becomes the kept pair when it finishes, at depth 1.
+    // E reaches it again at depth 3. Its child is then at depth 4, past a limit of 3, so it has to be walked again.
+    [Fact]
+    public void Kept_pair_reached_again_deeper_still_hits_the_depth_limit()
+    {
+        static SharedNode Leaf(int value) => new() { Value = value };
+        static SharedNode Graph()
+        {
+            var kept = new SharedNode { Value = 9, A = Leaf(10) };
+            return new SharedNode
+            {
+                A = new SharedNode { A = Leaf(1), B = Leaf(2), C = Leaf(3), D = Leaf(4), E = Leaf(5) },
+                B = new SharedNode { A = Leaf(6), B = Leaf(7), C = Leaf(8), D = Leaf(9), E = Leaf(10) },
+                C = new SharedNode { A = Leaf(11), B = Leaf(12), C = Leaf(13) },
+                D = kept,
+                E = new SharedNode { A = new SharedNode { A = kept } },
+            };
+        }
+
+        var left = Graph();
+        var right = Graph();
+        left.Should().BeEquivalentTo(right, o => o.WithMaxDepth(4));
+        var msg = Message(() => left.Should().BeEquivalentTo(right, o => o.WithMaxDepth(3)));
+        Assert.Equal("Expected left to be equivalent to the expected SharedNode, but:\n  E.A.A.A is nested deeper than 3 levels.", msg);
+    }
+
+    // 9 lookup objects in turn: 17 other small pairs finish between two reaches of one, more than the first two kept
+    // pairs outlive. The third kept pair stays for Equivalency.MemoKeepLong and is found. From there every equal pair
+    // is settled, and each lookup is walked once more: 34 walks, 340 reads. Settling from the start reads 90,
+    // and walking a lookup for every row reads 3,000.
+    // 50 lookup objects in turn: 99 others finish between two reaches, so it takes a stay of 100 or more to find one.
+    // 116 walks, 1,160 reads. Settling from the start reads 500, and a long stay of 60 reads 3,000.
+    [Theory]
+    [InlineData(9, 90, 400)]
+    [InlineData(50, 500, 1500)]
+    public void Lookup_objects_held_by_rows_in_turn_are_walked_a_bounded_number_of_times(int lookups, int least, int most)
+    {
+        var reads = new ReadCount();
+        var (left, right) = RowsHoldingInTurn(lookups, 300, reads);
+        Bounded(() => { left.Should().BeEquivalentTo(right); return 0; });
+        Assert.InRange(reads.Reads, least, most);
+    }
+
+    // Each row's own object finishes before the shared one, so the first kept pair is never reached again.
+    // It gives way after Equivalency.MemoKeepShort others, and the third kept pair is the shared one: 12 walks, 120 reads.
+    // With a kept pair that never gives way it is 2,410, and with long stays only it is 610.
+    [Fact]
+    public void Shared_object_behind_an_object_of_the_row_is_found_when_the_kept_pair_gives_way()
+    {
+        var reads = new ReadCount();
+        var a = new CountedNode(reads) { Value = 1 };
+        var b = new CountedNode(reads) { Value = 1 };
+        var left = Enumerable.Range(0, 300).Select(i => new OwnThenSharedRow { Mine = new EqPerson { Id = i }, Shared = a, Id = i }).ToList();
+        var right = Enumerable.Range(0, 300).Select(i => new OwnThenSharedRow { Mine = new EqPerson { Id = i }, Shared = b, Id = i }).ToList();
+        Bounded(() => { left.Should().BeEquivalentTo(right); return 0; });
+        Assert.InRange(reads.Reads, 10, 200);
+    }
+
+    // Each row has an object of its own, then the shared one, then two more of its own, so a row finishes five small
+    // pairs and the shared one is the second. A kept pair that gives way after 16 or 180 others is replaced one or
+    // two places further on in the row each time, so it takes the two short stays and two long ones before the shared
+    // pair is kept and the next row finds it: 80 walks, 800 reads. If a long stay never ends, or the short stays come
+    // back after it, the shared pair is never the kept one and only the work count stops the walks, at 1,450 reads.
+    [Fact]
+    public void Shared_object_among_objects_of_the_row_is_found_after_the_long_stays()
+    {
+        var reads = new ReadCount();
+        var a = new CountedNode(reads) { Value = 1 };
+        var b = new CountedNode(reads) { Value = 1 };
+        List<SharedAmongOwnRow> Rows(CountedNode shared) => Enumerable.Range(0, 300).Select(i => new SharedAmongOwnRow
+        {
+            Mine1 = new EqPerson { Id = i },
+            Shared = shared,
+            Mine2 = new EqPerson { Id = i },
+            Mine3 = new EqPerson { Id = i },
+            Id = i,
+        }).ToList();
+        var left = Rows(a);
+        var right = Rows(b);
+        Bounded(() => { left.Should().BeEquivalentTo(right); return 0; });
+        Assert.InRange(reads.Reads, 10, 1100);
+    }
+
+    // 200 lookup objects in turn: 399 other small pairs finish between two reaches of one, so no kept pair is found.
+    // The list of 1,000 rows counts 1,001 by itself, so the work passes Equivalency.MemoAllWork in row 12. From there
+    // every equal pair is settled and each lookup is walked once more: 211 walks, 2,110 reads. Settling from the
+    // start reads 2,000, never doing so 10,000, and a switch at 2,048 reads 7,230.
+    [Fact]
+    public void Lookup_objects_too_many_to_keep_are_settled_once_the_comparison_is_large()
+    {
+        var reads = new ReadCount();
+        var (left, right) = RowsHoldingInTurn(200, 1000, reads);
+        Bounded(() => { left.Should().BeEquivalentTo(right); return 0; });
+        Assert.InRange(reads.Reads, 2000, 3000);
+    }
+
+    // 300 objects in turn, each with a string of 4,096 characters. A string that long counts 16, so each pair is
+    // large and is settled when first walked: 300 walks, 600 reads. With strings not counted it is 1,020.
+    [Fact]
+    public void Shared_object_with_a_long_string_is_walked_once()
+    {
+        var reads = new ReadCount();
+        var textA = new string('x', 4096);
+        var textB = new string('x', 4096);
+        var a = Enumerable.Range(0, 300).Select(_ => new TextNode(reads, textA)).ToList();
+        var b = Enumerable.Range(0, 300).Select(_ => new TextNode(reads, textB)).ToList();
+        var left = Enumerable.Range(0, 600).Select(i => new TextRow { Doc = a[i % 300], Id = i }).ToList();
+        var right = Enumerable.Range(0, 600).Select(i => new TextRow { Doc = b[i % 300], Id = i }).ToList();
+        Bounded(() => { left.Should().BeEquivalentTo(right); return 0; });
+        Assert.InRange(reads.Reads, 600, 700);
+    }
+
+    // 300 chains of 6 objects in turn, each object with 16 members. 16 members count 2, so a chain is 18 and is
+    // settled when first walked: 300 walks, 3,600 reads. With members not counted a chain is 6, and the
+    // first ones are walked again: 4,310 reads.
+    [Fact]
+    public void Shared_chain_of_wide_objects_is_walked_once()
+    {
+        var reads = new ReadCount();
+        WideNode Chain()
+        {
+            WideNode? node = null;
+            for (var i = 0; i < 6; i++)
+            {
+                node = new WideNode(reads, node) { P01 = i };
+            }
+
+            return node!;
+        }
+
+        var a = Enumerable.Range(0, 300).Select(_ => Chain()).ToList();
+        var b = Enumerable.Range(0, 300).Select(_ => Chain()).ToList();
+        var left = Enumerable.Range(0, 600).Select(i => new WideRow { Chain = a[i % 300], Id = i }).ToList();
+        var right = Enumerable.Range(0, 600).Select(i => new WideRow { Chain = b[i % 300], Id = i }).ToList();
+        Bounded(() => { left.Should().BeEquivalentTo(right); return 0; });
+        Assert.InRange(reads.Reads, 3600, 4000);
+    }
+
+    // The first probe of the pair finds a difference and stops. If the pair were then kept as equal,
+    // both expected items would match the same subject item.
+    [Fact]
+    public void Pair_that_differs_inside_an_unordered_match_is_not_kept_as_equal()
+    {
+        var a = new SharedNode { Value = 1 };
+        var b = new SharedNode { Value = 2 };
+        var left = new[] { a, a };
+        var right = new[] { b, b };
+        var msg = Message(() => left.Should().BeEquivalentTo(right));
+        Assert.Contains("\n  [0] expected SharedNode { Value = 2,", msg);
+        Assert.Contains("\n  [1] expected SharedNode { Value = 2,", msg);
+    }
+
+    // Under First, the child's way back to its parent is an ignored cycle, so the child shows no difference there.
+    // Under Second the same child is reached outside its parent, the way back is compared and the names differ.
+    [Fact]
+    public void Pair_with_an_ignored_cycle_under_it_is_not_kept_as_equal()
+    {
+        var left = new CycleRoot { First = Cyclic("a") };
+        left.Second = left.First.Child;
+        var right = new CycleRoot { First = Cyclic("b") };
+        right.Second = right.First.Child;
+        var msg = Message(() => left.Should().BeEquivalentTo(right, o => o.IgnoringCyclicReferences()));
+        Assert.Equal("Expected left to be equivalent to the expected CycleRoot, but:\n  First.Name was \"a\", expected \"b\".\n  Second.Back.Name was \"a\", expected \"b\".", msg);
+    }
+
+    // 50 rows in reverse order hold one small node. Each row is probed in place, fails on Id, and is matched by hash,
+    // so the node is reached about 100 times. It is read once, 10 reads. Walking it at every reach is 750.
+    [Fact]
+    public void Small_node_shared_by_reordered_rows_is_read_once()
+    {
+        const int rows = 50;
+        var reads = new ReadCount();
+        var a = new CountedNode(reads) { Value = 1 };
+        var b = new CountedNode(reads) { Value = 1 };
+        var left = Enumerable.Range(0, rows).Select(i => new NodeRow { Shared = a, Id = i }).ToList();
+        var right = Enumerable.Range(0, rows).Select(i => new NodeRow { Shared = b, Id = rows - 1 - i }).ToList();
+        Bounded(() => { left.Should().BeEquivalentTo(right); return 0; });
+        Assert.InRange(reads.Reads, 10, 19);
+    }
+
+    [Fact]
+    public void Diamond_graph_compare_does_not_walk_every_path()
+    {
+        const int levels = 12;
+        var reads = new ReadCount();
+        var left = DiamondGraph(levels, 1, reads);
+        var right = DiamondGraph(levels, 1, reads);
+        Bounded(() => { left.Should().BeEquivalentTo(right, o => o.WithMaxDepth(2 * levels)); return 0; });
+        Assert.InRange(reads.Reads, levels, DiamondReadBudget);
+    }
+
+    [Fact]
+    public void Diamond_graph_mismatch_names_the_first_differing_path_and_counts_every_path()
+    {
+        const int levels = 12;
+        var reads = new ReadCount();
+        var left = DiamondGraph(levels, 1, reads);
+        var right = DiamondGraph(levels, 2, reads);
+        var msg = Bounded(() => Message(() => left.Should().BeEquivalentTo(right, o => o.WithMaxDepth(2 * levels))));
+        Assert.Contains("\n  " + string.Concat(Enumerable.Repeat("Left.Next.", levels)) + "Value was 1, expected 2.", msg);
+        Assert.EndsWith("\n  ... and 4086 more differences", msg);
+        Assert.InRange(reads.Reads, levels, DiamondReadBudget);
     }
 
     [Fact]
